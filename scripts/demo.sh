@@ -55,6 +55,7 @@ cat <<'EOF'
    交接记录      http://localhost:8000/handovers
    水尺表        http://localhost:8000/tables
    单舷查数      http://localhost:8000/lookup
+   零点核查      http://localhost:8000/offset-check
 
  停止：./scripts/demo.sh --down   （数据库在宿主 ./data/metrology.db）
 ====================================================================

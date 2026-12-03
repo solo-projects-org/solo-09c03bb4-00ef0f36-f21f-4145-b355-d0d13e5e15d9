@@ -22,6 +22,7 @@
     <a href="{{ url_for('main.tables') }}" class="{{ 'active' if request.endpoint and request.endpoint.startswith('main.table') else '' }}">水尺表</a>
     <a href="{{ url_for('main.switches') }}" class="{{ 'active' if request.endpoint == 'main.switches' else '' }}">换表流程</a>
     <a href="{{ url_for('main.lookup') }}" class="{{ 'active' if request.endpoint == 'main.lookup' else '' }}">单舷查数</a>
+    <a href="{{ url_for('main.offset_check_page') }}" class="{{ 'active' if request.endpoint and request.endpoint.startswith('main.offset_check') else '' }}">零点核查</a>
   </nav>
   <span class="spacer"></span>
   <span class="density-tag">标定密度 1.025 t/m³</span>

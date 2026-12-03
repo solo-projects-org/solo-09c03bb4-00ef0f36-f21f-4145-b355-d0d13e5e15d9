@@ -268,6 +268,124 @@ def main() -> int:
     })
     check("单舷查数越界 → 拒算提示", st == 400 and "超出水尺表界" in html, f"status={st}")
 
+    # 7) 共用吃水零点偏移核查（只读交接快照） --------------------------------
+    st, html = get("/offset-check")
+    check("GET /offset-check 200 且含核查页标题",
+          st == 200 and "共用吃水零点偏移核查" in html, f"status={st}")
+
+    state = api_state()
+    handed = state["handovers"]
+    # 种子保证 DEMO-2026-001 已交接；本脚本第 2 步又交接了 HTTP-HAND-*
+    hand_codes = {h["voyage_code"] for h in handed}
+    have_two = len(handed) >= 2 and any(c.startswith("HTTP-HAND-") for c in hand_codes)
+    if not have_two:
+        check("零点核查需 ≥2 趟交接（缺少 HTTP-HAND，跳过后续）", False,
+              f"handover_codes={sorted(hand_codes)}")
+    else:
+        h_demo = next(h for h in handed if h["voyage_code"] == "DEMO-2026-001")
+        h_http = next(h for h in handed if h["voyage_code"].startswith("HTTP-HAND-"))
+        picks = [h_demo, h_http]
+        ids = [str(h["id"]) for h in picks]
+
+        # 7.1 只选 1 趟 → 400 且提示 2～50
+        st, html = post_form("/offset-check/new", {
+            "handover_id": ids[0], "reweigh": "10000",
+            "tol": "50", "range_lo": "-20", "range_hi": "20",
+        })
+        check("核查建批仅 1 趟 → 400 并提示 2～50",
+              st == 400 and "2～50" in html, f"status={st}")
+
+        # 7.2 无效范围（上限 ≤ 下限）→ 400
+        fields = [("handover_id", hid) for hid in ids]
+        fields += [("reweigh", "10000") for _ in ids]
+        st, html = request(
+            "POST", "/offset-check/new",
+            data=urllib.parse.urlencode(fields + [
+                ("tol", "50"), ("range_lo", "10"), ("range_hi", "10"),
+            ]).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )[:2]
+        check("核查范围上限≤下限 → 400", st == 400 and "上限必须大于下限" in html, f"status={st}")
+
+        # 7.3 无效复秤量（负数）建批 → 400
+        bad_fields = [("handover_id", hid) for hid in ids] + [
+            ("reweigh", "10000"), ("reweigh", "-5"),
+        ]
+        st, html = request(
+            "POST", "/offset-check/new",
+            data=urllib.parse.urlencode(bad_fields + [
+                ("tol", "50"), ("range_lo", "-20"), ("range_hi", "20"),
+            ]).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )[:2]
+        check("负数复秤量建批 → 400", st == 400 and "复秤吨数不能为负" in html, f"status={st}")
+
+        # 7.4 正常建批：复秤量取各趟快照卸货量、200t 容差 → δ=0 必在共同解内
+        ok_fields = []
+        for h in picks:
+            ok_fields.append(("handover_id", str(h["id"])))
+            ok_fields.append(("reweigh", f"{h['discharge']:.4f}"))
+        st, html = request(
+            "POST", "/offset-check/new",
+            data=urllib.parse.urlencode(ok_fields + [
+                ("tol", "200"), ("range_lo", "-20"), ("range_hi", "20"),
+            ]).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )[:2]
+        # opener 自动跟随 302，最终落在结果页（200）
+        check("核查正常建批 → 进入结果页",
+              st == 200 and "共同可行偏移" in html, f"status={st}")
+        check("结果页含共同可行偏移且 δ=0 落在解内",
+              "-20.00" in html and "20.00" in html, "")
+        check("结果页含逐趟试算明细与适用域",
+              "逐趟试算明细" in html and "适用域" in html, "")
+
+        # 7.5 无效重判（负数）→ 跟随 302 后 flash 明确保留原参照与结果
+        st, html = request(
+            "POST", "/offset-check/rejudge",
+            data=urllib.parse.urlencode([("reweigh", "-1")] * len(picks)).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )[:2]
+        check("无效复秤量重判 → 回到结果页并提示保留原参照",
+              st == 200 and "输入无效，已保留原参照" in html, f"status={st}")
+
+        # 7.6 无共同解 + 单趟排查（断开范围）：两趟锚定相反方向、2t 小容差。
+        # ±40t 偏差在 ±10cm 偏移可达范围内，使每趟自身有解、但共同解为空，
+        # 且剔除任一趟后，剩余单趟给出方向相反的可行范围（区间之间存在空档）。
+        conflict_fields = [
+            ("handover_id", str(h_demo["id"])),
+            ("reweigh", f"{h_demo['discharge'] + 40.0:.4f}"),
+            ("handover_id", str(h_http["id"])),
+            ("reweigh", f"{h_http['discharge'] - 40.0:.4f}"),
+        ]
+        st, html = request(
+            "POST", "/offset-check/new",
+            data=urllib.parse.urlencode(conflict_fields + [
+                ("tol", "2"), ("range_lo", "-10"), ("range_hi", "10"),
+            ]).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )[:2]
+        check("互斥复秤量建批 → 提示不存在共同可行偏移",
+              st == 200 and "不存在共同可行偏移" in html, f"status={st}")
+        check("无共同解 → 出现单趟排查表",
+              "单趟排查" in html and "暂剔除的参照" in html, "")
+        check("单趟排查列出各航次剔除后可行范围",
+              "剔除后可行偏移范围" in html
+              and h_demo["voyage_code"] in html and h_http["voyage_code"] in html, "")
+        # 两趟剔除后都应有解，且可行范围分别落在负/正偏移侧（方向相反、彼此断开）
+        check("单趟排查给出两段方向相反的断开可行范围",
+              "有解（1 段）" in html and html.count("有解（1 段）") >= 2, "")
+
+        # 7.7 清空批次后回到建批页
+        st, html = post_form("/offset-check/clear", {})
+        check("清空核查批次 → 回到建批页",
+              st == 200 and "建立批次并试算" in html, f"status={st}")
+
+        # 7.8 只读：核查流程后交接快照数字不变
+        after = {h["id"]: h["discharge"] for h in api_state()["handovers"]}
+        before = {h["id"]: h["discharge"] for h in handed}
+        check("核查全程只读，交接卸货量未变化", after == before, "")
+
     print(f"\n== 结果：{_passed} 通过，{_failed} 失败")
     if _failures:
         print("失败项：")

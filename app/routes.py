@@ -4,13 +4,15 @@ from __future__ import annotations
 import json
 
 from flask import (
-    Blueprint, flash, jsonify, redirect, render_template, request, url_for,
+    Blueprint, flash, jsonify, redirect, render_template, request, session, url_for,
 )
 
-from . import core
+from . import core, offset_check
 from .db import get_db
 
 bp = Blueprint("main", __name__)
+
+OFFSET_SESSION_KEY = "offset_check_batch"
 
 
 # ---------------------------------------------------------------------------
@@ -419,3 +421,192 @@ def lookup_post():
         "lookup.html", tables=tables, selected_table=selected,
         form=form, result=result, error=None,
     ), 400
+
+
+# ---------------------------------------------------------------------------
+# 共用吃水零点偏移核查（只读交接快照；批次与复秤参照保存在会话里）
+# ---------------------------------------------------------------------------
+def _session_batch() -> dict | None:
+    return session.get(OFFSET_SESSION_KEY)
+
+
+def _render_offset_page(conn, *, error: str | None = None, form_data: dict | None = None):
+    """渲染核查页：无批次时显示建批表单，有批次时显示本批参照与试算结果。"""
+    handovers = core.list_handovers(conn)
+    batch = _session_batch()
+    result = None
+    rows_ctx: list[dict] = []
+    if batch is not None:
+        try:
+            vcs = [
+                offset_check.load_check_voyage(conn, item["handover_id"], item["reweigh"])
+                for item in batch["voyages"]
+            ]
+            result = offset_check.run_check(
+                vcs,
+                tol=batch["tol"],
+                search_lo_m=batch["search_lo"] / 100.0,
+                search_hi_m=batch["search_hi"] / 100.0,
+            )
+            rows_ctx = [
+                {
+                    "vc": vc,
+                    "detail": detail,
+                    "ranges_cm": offset_check.describe_ranges_cm(detail["own_ranges"]),
+                    "domain_cm": (
+                        round(offset_check.cm(detail["domain"][0]), 2),
+                        round(offset_check.cm(detail["domain"][1]), 2),
+                    ),
+                }
+                for vc, detail in zip(vcs, result["per_voyage"])
+            ]
+        except offset_check.OffsetCheckError as exc:
+            # 数据被外部清理等极端情况：废弃会话批次并回到建批页
+            session.pop(OFFSET_SESSION_KEY, None)
+            flash(f"原核查批次已失效（{exc}），请重新建批。", "error")
+            batch = None
+            result = None
+            rows_ctx = []
+    return render_template(
+        "offset_check.html",
+        handovers=handovers,
+        batch=batch,
+        result=result,
+        rows_ctx=rows_ctx,
+        common_cm=(
+            offset_check.describe_ranges_cm(result["common_ranges"])
+            if result else None
+        ),
+        drop_cm=[
+            {
+                **d,
+                "ranges_cm": offset_check.describe_ranges_cm(d["ranges"]),
+            }
+            for d in (result["drop_ones"] if result else [])
+        ],
+        error=error,
+        form_data=form_data or {},
+    )
+
+
+@bp.get("/offset-check")
+def offset_check_page():
+    return _render_offset_page(get_db())
+
+
+@bp.post("/offset-check/new")
+def offset_check_new():
+    """建批：选 2～50 个已交接航次，逐趟复秤吨数 + 共用容差 + 偏移范围（厘米）。"""
+    conn = get_db()
+    form = request.form
+    form_data = {
+        "tol": form.get("tol", ""),
+        "range_lo": form.get("range_lo", ""),
+        "range_hi": form.get("range_hi", ""),
+    }
+    try:
+        raw_ids = form.getlist("handover_id")
+        if not raw_ids:
+            raise offset_check.OffsetCheckError("请勾选至少 2 个已交接航次")
+        reweigh_values = form.getlist("reweigh")
+        # 必须先按表单位置把“勾选的航次”与“同行复秤量”配对，再做去重，
+        # 否则重复勾选会让 id 与复秤量错位
+        if len(reweigh_values) != len(raw_ids):
+            raise offset_check.OffsetCheckError("每趟都必须填写复秤吨数")
+
+        tol = offset_check.parse_tolerance(form.get("tol"))
+        lo_cm = offset_check.parse_cm(form.get("range_lo"), "偏移范围下限(厘米)")
+        hi_cm = offset_check.parse_cm(form.get("range_hi"), "偏移范围上限(厘米)")
+        offset_check.validate_range(lo_cm, hi_cm)
+
+        # 配对后按 handover_id 去重，保留首次出现的复秤量与页面顺序
+        seen: set[int] = set()
+        items: list[dict] = []
+        for raw, raw_w in zip(raw_ids, reweigh_values):
+            try:
+                hid = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise offset_check.OffsetCheckError("勾选的航次标识无效，请重新建批") from exc
+            if hid in seen:
+                continue
+            seen.add(hid)
+            probe = offset_check.load_check_voyage(conn, hid, 0.0)
+            w = offset_check.parse_reweigh(raw_w, probe.voyage_code)
+            items.append({"handover_id": hid, "reweigh": w})
+
+        if not (offset_check.MIN_VOYAGES <= len(items) <= offset_check.MAX_VOYAGES):
+            raise offset_check.OffsetCheckError(
+                f"每批需选择 {offset_check.MIN_VOYAGES}～"
+                f"{offset_check.MAX_VOYAGES} 个已交接航次，当前选了 {len(items)} 个"
+            )
+        # 完整试算一次，确保批次可算（任何异常都不落会话，原参照保持不变）
+        vcs = [
+            offset_check.load_check_voyage(conn, it["handover_id"], it["reweigh"])
+            for it in items
+        ]
+        offset_check.run_check(vcs, tol, lo_cm / 100.0, hi_cm / 100.0)
+    except (offset_check.OffsetCheckError, core.WorkflowError, ValueError) as exc:
+        msg = str(exc)
+        return _render_offset_page(conn, error=msg, form_data=form_data), 400
+
+    session[OFFSET_SESSION_KEY] = {
+        "voyages": items,
+        "tol": tol,
+        "search_lo": lo_cm,
+        "search_hi": hi_cm,
+        "created_at": core.now_str(),
+    }
+    session.modified = True
+    flash(
+        f"已建立核查批次（{len(items)} 趟，容差 ±{tol:g} 吨，"
+        f"偏移范围 {lo_cm:g}～{hi_cm:g} 厘米）；核查只读取交接快照，未改动任何业务数据。",
+        "success",
+    )
+    return redirect(url_for("main.offset_check_page"))
+
+
+@bp.post("/offset-check/rejudge")
+def offset_check_rejudge():
+    """逐趟改填复秤量后用本批参照重判；任一输入无效则保留原参照与结果。"""
+    conn = get_db()
+    batch = _session_batch()
+    if batch is None:
+        flash("当前没有核查批次，请先选择航次建批。", "error")
+        return redirect(url_for("main.offset_check_page"))
+    form = request.form
+    try:
+        new_values = form.getlist("reweigh")
+        if len(new_values) != len(batch["voyages"]):
+            raise offset_check.OffsetCheckError(
+                "复秤吨数条目数与本批航次数不一致，请整页重新提交"
+            )
+        new_items = []
+        for old, raw_w in zip(batch["voyages"], new_values):
+            probe = offset_check.load_check_voyage(conn, old["handover_id"], 0.0)
+            w = offset_check.parse_reweigh(raw_w, probe.voyage_code)
+            new_items.append({"handover_id": old["handover_id"], "reweigh": w})
+        # 试算通过才替换会话参照；失败则旧参照与旧结果原样保留
+        vcs = [
+            offset_check.load_check_voyage(conn, it["handover_id"], it["reweigh"])
+            for it in new_items
+        ]
+        offset_check.run_check(
+            vcs, batch["tol"],
+            batch["search_lo"] / 100.0, batch["search_hi"] / 100.0,
+        )
+    except (offset_check.OffsetCheckError, core.WorkflowError, ValueError) as exc:
+        flash(f"复秤量输入无效，已保留原参照与上次结果：{exc}", "error")
+        return redirect(url_for("main.offset_check_page"))
+
+    batch["voyages"] = new_items
+    session[OFFSET_SESSION_KEY] = batch
+    session.modified = True
+    flash("已按本批容差与偏移范围，用新填的复秤量重新判定。", "success")
+    return redirect(url_for("main.offset_check_page"))
+
+
+@bp.post("/offset-check/clear")
+def offset_check_clear():
+    session.pop(OFFSET_SESSION_KEY, None)
+    flash("已清空本批核查参照（交接快照与业务数据不受影响）。", "info")
+    return redirect(url_for("main.offset_check_page"))

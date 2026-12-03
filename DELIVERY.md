@@ -212,3 +212,91 @@ python3 scripts/selftest_http.py               # 37/37 PASS
 结论：需求中的计算口径、越界拒算、SQLite 底数、表版追溯、交接快照、换表准备/生效批量重算/失败自动退回、
 Docker Compose 与可试跑样例均已实现并通过 15 个单元/路由测试 + 37 项 HTTP E2E + 样例全链路断言；
 唯一未在本环境执行的是 Docker 镜像的实际构建（环境缺 Docker），其余均为实测通过。
+
+---
+
+# 增量交付：共用吃水零点偏移核查页（2026-12-03）
+
+## 七、需求逐条落实
+
+| # | 需求要点 | 落实情况 | 主要位置 |
+|---|---|---|---|
+| 1 | 加核查页，选 2～50 个**已交接航次** | `/offset-check` 建批表单只列 `handovers` 记录；服务端强制 2～50（`MIN_VOYAGES/MAX_VOYAGES`），重复勾选按 handover_id 去重且先配对后去重防止与复秤量错位 | `routes.py:offset_check_new`、`offset_check.py` |
+| 2 | 逐趟填复秤吨数；填共用吨数容差与待查偏移范围（厘米） | 每行一个复秤输入（勾选才启用）；容差单边非负、范围上下限均为有限厘米且上限>下限，范围限 ±1000cm | 建批表单 + `parse_tolerance/parse_cm/validate_range` |
+| 3 | 同一偏移加到每趟卸前、卸后吃水，按各自交接快照的表版、密度、非货物重试算 | `trial_discharge` 把 δ（米）同时加两舷，按快照 `table_id` 读表行，复用 `core.compute_reading` 走插值→密度换算→扣非货→相减，与正式计重同口径 | `offset_check.py:load_check_voyage/trial_discharge` |
+| 4 | 任一吃水越界，该偏移就不适用于这趟 | 适用域=表界减两舷原始吃水取交集；域内才试算，越界由 `interpolate_displacement` 抛 `DraftOutOfRange`，该 δ 不计入本趟可行集；页面逐趟显示适用域 | `applicable_domain/voyage_feasible_ranges` |
+| 5 | 列出所有航次试算量都在各自复秤容差内的偏移**闭区间**，保留单点和区间之间的空档 | 分段线性精确求解（非采样）：表内吃水点平移到 δ 轴 + 适用域端点 + 范围端点并成全局网格，逐单元解 `r−tol ≤ aδ+b ≤ r+tol`，各趟可行集合求交；输出闭区间集合，区间/单点分型，空档由 `merge/intersect` 的 EPS 判定严格保留 | `build_grid/_linear_roots/voyage_feasible_ranges/intersect_intervals` |
+| 6 | 无共同解时，列出暂去掉哪一趟复秤参照就能有解，附各自可行范围 | `run_check` 在共同解为空时逐趟剔除一个参照、对其余航次重判交集，给出每方案 `feasible/ranges/remaining_members`，页面“单趟排查”表展示（含“仍无共同解”） | `run_check.drop_ones`、模板单趟排查卡 |
+| 7 | 逐趟改填复秤量后用本批参照重判；输入无效则保留原参照和结果 | `/offset-check/rejudge` 先全量校验+试算，通过才替换会话参照；任一无效直接 flash 并 redirect，会话批次不动（有测试覆盖） | `offset_check_rejudge` |
+| 8 | 核查过程只读交接快照 | 引擎仅 SELECT `handovers/table_versions/table_rows/voyages`，无任何 INSERT/UPDATE/DELETE；批次/复秤/参数存 Flask session；测试比对 `/api/state` 前后 handover 全等 | `offset_check.py` 全文 + `test_read_only_does_not_mutate_snapshots` |
+| 9 | Docker Compose 启动网页演示 | 未改 compose/Dockerfile（纯 Python/模板/静态文件新增，镜像已 COPY app 目录，无需改构建）；本环境无 docker，用相同 gunicorn 入口直跑验证（见下） | docker-compose.yml 不变 |
+| 10 | 完工前核对、试跑断开范围和单趟排查、写明功能/实测/未完成项 | 22 个 unittest + 51 项 HTTP 自测全绿；断开范围与单趟排查均有单元+黑盒+暴力枚举交叉验证；见本章节与第六节 | tests/、scripts/selftest_http.py |
+
+## 八、本次新增/改动文件
+
+```
+app/offset_check.py              # 新增：核查领域引擎（约 400 行，无 Flask 依赖，可独立测试）
+app/routes.py                    # 改动：+4 个路由（GET 页 / new / rejudge / clear），session 批次
+app/templates/offset_check.html  # 新增：建批表单 + 共同解 + 单趟排查 + 逐趟明细 + 重判表单
+app/templates/base.html          # 改动：导航栏加“零点核查”
+app/templates/index.html         # 改动：仪表盘加核查入口卡
+tests/test_offset_check.py       # 新增：4 个引擎用例 + 3 个 Web 用例（共 7 个）
+scripts/selftest_http.py         # 改动：+14 项核查黑盒检查（37 → 51）
+README.md                        # 改动：页面一览 + 核查专章 + 测试计数
+DELIVERY.md                      # 改动：本章节
+```
+数据库 schema、`core.py` 计算口径、`db.py`、Dockerfile/compose、样例 CSV 均**未改动**。
+
+## 九、实现要点
+
+- **精确而非采样**：Q_i(δ) 是分段线性函数，分界点全部来自表内吃水点（平移到 δ 轴）与适用域端点。
+  网格单元内每趟 Q_i 线性，容差不等式退化为一元一次区间求解；网格顶点逐个直接试算。
+  已用独立的 0.1mm 步长暴力枚举对随机/锚定/折点三类场景交叉验证，**精确解与枚举零分歧**，
+  并校验每个区间外侧紧邻点不可行（空档真实）、锚点必在共同解内。
+- **空档保留**：区间合并/交集仅在端点间距 ≤ 1e-9 m（纯浮点容差）时才相接，业务量级的空档不会被填平；
+  单点（lo==hi）作为独立段输出，模板用“单点”徽章与区间区分。
+- **只读保证**：引擎不接受写库连接操作，路由层也无任何写业务表语句；唯一写操作是 Flask 签名会话 cookie。
+- **失败原子性**：建批与重判都先完整试算成功才落会话，任何输入/数据异常都不改变既有参照与上次结果。
+- **去重配对**：先按表单位置把 `handover_id` 与同行 `reweigh` 配对，再按 id 去重，避免重复勾选造成错位（该缺陷在自测中发现并已修复+回归）。
+
+## 十、实测结果（本环境真实输出）
+
+### 10.1 单元/路由测试：22/22 通过
+
+```
+$ python3 -m unittest discover -s tests
+......................
+Ran 22 tests in 3.7s
+OK
+```
+新增 7 个用例：δ=0 还原快照且越界偏移抛 `DraftOutOfRange`；两趟可行带断开（空档 11.8cm）交集为空、
+tol=0 精确单点、merge 不吞单点；三趟无共同解的单趟排查（剔除矛盾趟 C3 后解覆盖 +5cm，剔除其余仍无解）、
+改相容后共同解恢复且 drop_ones 为空；输入校验；网页建批/无效保留/清空/无共同解渲染/只读全等。
+
+### 10.2 HTTP 端到端：51/51 通过
+
+```
+$ python3 scripts/selftest_http.py
+... 互斥复秤量建批 → 提示不存在共同可行偏移 PASS
+... 无共同解 → 出现单趟排查表 PASS
+... 单趟排查给出两段方向相反的断开可行范围 PASS
+== 结果：51 通过，0 失败
+```
+
+### 10.3 人工试跑（断开范围 + 单趟排查，真实页面）
+
+对样例 3 趟交接航次，001/002 复秤锚 +5cm、003 锚 −10cm、容差 5t：
+页面显示“**不存在共同可行偏移**”，单趟排查表给出
+`剔除 DEMO-2026-003 → 有解（1 段）[+4.18, +5.82] cm`，剔除 001/002 均“仍无共同解”，
+与构造预期完全一致；把 003 复秤量改为 +5cm 锚点重判后，共同解恢复为 `[+4.31, +5.69] cm`、单趟排查区块消失。
+无效重判（负数/非数字）实测 flash“复秤量输入无效，已保留原参照与上次结果”，原 16,632.00 等参照保持不变。
+
+## 十一、本次增量的未完成项 / 限制
+
+1. **Docker 实际构建仍未在本环境执行**（沿用第六节第 1 条：环境无 docker）；
+   本次未改 Dockerfile/compose，新增文件均在已 COPY 的 `app/`、`tests/`、`scripts/` 内，
+   已用与容器 CMD 相同的 gunicorn 命令直跑通过全部测试；请在有 Docker 的环境跑 `./scripts/demo.sh` 终验。
+2. 核查批次与复秤参照存于**浏览器会话 cookie**（签名不加密），清空或换浏览器即失效，未做服务端持久化——
+   这与“核查只读、不留业务数据”的定位一致；若需留存核查报告，可后续加导出/留痕模块。
+3. 网格规模随“航次数 × 表行数”线性增长，50 趟 × 数百行表仍为毫秒~十毫秒级；若未来单表破千行且批次常满 50 趟，
+   可再做只截取搜索范围邻域表点的剪枝优化。

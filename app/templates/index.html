@@ -132,6 +132,21 @@
   </div>
 </div>
 
+<div class="card" style="border-color:#b9cde0; background:linear-gradient(120deg,#f4f8fc,#fff)">
+  <h2>🧭 共用吃水零点偏移核查
+    <span class="hint">只读交接快照，解释水尺计重与独立复秤的差异</span>
+  </h2>
+  <p class="small" style="margin-top:0">
+    选 2～50 个已交接航次，逐趟填复秤吨数与共用容差、待查偏移范围（厘米）；
+    同一偏移加到每趟卸前/卸后吃水并按各自快照表版、密度、非货物重重算，
+    给出全部航次都满足容差的偏移闭区间（保留单点与空档）；无共同解时逐趟剔除复秤参照给出单趟排查范围。
+  </p>
+  <div class="actions">
+    <a class="btn btn-primary" href="{{ url_for('main.offset_check_page') }}">进入零点核查</a>
+    <a class="btn btn-outline" href="{{ url_for('main.handovers') }}">先看交接快照</a>
+  </div>
+</div>
+
 <div class="card">
   <h2>试跑指引（Docker Compose 样例）</h2>
   <p class="small muted" style="margin-top:0">

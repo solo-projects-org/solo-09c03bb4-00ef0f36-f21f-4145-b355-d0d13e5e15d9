@@ -1,0 +1,273 @@
+{% extends "base.html" %}
+{% block title %}零点偏移核查 · 码头水尺复核{% endblock %}
+{% block content %}
+
+<div class="section-head">
+  <h2>共用吃水零点偏移核查（只读交接快照）</h2>
+</div>
+
+<div class="notice">
+  核查口径：把<b>同一个偏移 δ（厘米）</b>同时加到每趟交接快照的卸前、卸后吃水上，
+  按各趟快照<b>自己的表版、实测密度与非货物总重</b>重新插值换算卸货量；任一舷吃水越界则该 δ 对本趟不适用。
+  当每趟试算量与该趟独立复秤吨数之差都不超过共用容差时，δ 成立。本页<b>只读取交接快照，不写任何业务数据</b>；
+  复秤参照与批次参数仅保存在本次浏览器会话中。
+</div>
+
+{# ============================ 无批次：建批表单 ============================ #}
+{% if not batch %}
+<div class="card">
+  <h2>第一步：选择 2～50 个已交接航次建立核查批次</h2>
+  {% if error %}
+    <div class="alert error"><span class="ico">✕</span><span>{{ error }}</span></div>
+  {% endif %}
+  {% if not handovers %}
+    <div class="alert warning"><span class="ico">!</span>
+      <span>系统中还没有交接记录。请先在 <a href="{{ url_for('main.voyages') }}">航次</a>
+        登记航次并办理交接，快照固化后才能纳入零点偏移核查。</span>
+    </div>
+  {% else %}
+  <form method="post" action="{{ url_for('main.offset_check_new') }}" id="new-batch-form">
+    <div class="table-wrap">
+      <table class="data" id="handover-pick">
+        <thead>
+        <tr>
+          <th style="width:42px">选择</th>
+          <th>交接ID</th><th>航次号</th><th>船名</th><th>快照表版</th>
+          <th class="num">快照卸货量(t)</th><th class="num" style="min-width:170px">独立复秤吨数(t) <span class="req">*</span></th>
+        </tr>
+        </thead>
+        <tbody>
+        {% for h in handovers %}
+          <tr>
+            <td><input type="checkbox" name="handover_id" value="{{ h.id }}" class="pick"
+                       style="width:auto; transform:scale(1.15)"></td>
+            <td>#{{ h.id }}</td>
+            <td><a href="{{ url_for('main.handover_detail', handover_id=h.id) }}"><b>{{ h.voyage_code }}</b></a></td>
+            <td>{{ h.ship_name }}</td>
+            <td><span class="badge gray">{{ h.version_no }}</span></td>
+            <td class="num">{{ h.discharge | f2 }}</td>
+            <td><input type="number" step="0.01" min="0" name="reweigh" class="rw"
+                       placeholder="勾选后填写" disabled></td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="small muted">已选 <b id="pick-count">0</b> 个航次（要求 {{ 2 }}～{{ 50 }} 个，且每个勾选航次都要填复秤吨数）。</p>
+
+    <div class="form-row" style="margin-top:8px">
+      <div class="field">
+        <label for="tol">共用吨数容差（吨，单边）<span class="req">*</span></label>
+        <input id="tol" name="tol" type="number" step="0.01" min="0" required
+               value="{{ form_data.get('tol', '') }}" placeholder="如 50">
+        <div class="help">判定条件：|试算卸货量 − 复秤吨数| ≤ 容差，对每一趟同时生效。</div>
+      </div>
+      <div class="field">
+        <label for="range_lo">待查偏移范围下限（厘米）<span class="req">*</span></label>
+        <input id="range_lo" name="range_lo" type="number" step="0.01" required
+               value="{{ form_data.get('range_lo', '-20') }}" placeholder="如 -20">
+        <div class="help">负值表示零点偏深、需整体上移吃水；可正可负，上限须大于下限。</div>
+      </div>
+      <div class="field">
+        <label for="range_hi">待查偏移范围上限（厘米）<span class="req">*</span></label>
+        <input id="range_hi" name="range_hi" type="number" step="0.01" required
+               value="{{ form_data.get('range_hi', '20') }}" placeholder="如 20">
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn btn-primary" type="submit">建立批次并试算</button>
+    </div>
+  </form>
+  {% endif %}
+</div>
+
+{# ============================ 批次结果 ============================ #}
+{% else %}
+<div class="card">
+  <h2>本批核查参数
+    <span class="hint">建批于 {{ batch.created_at }} · 共 {{ batch.voyages | length }} 趟 ·
+      容差 ±{{ batch.tol | f2 }} 吨 · 偏移范围 {{ batch.search_lo | f2 }}～{{ batch.search_hi | f2 }} 厘米</span>
+  </h2>
+  <div class="actions">
+    <form method="post" action="{{ url_for('main.offset_check_clear') }}"
+          onsubmit="return confirm('确认清空本批核查参照？交接快照与业务数据不会受影响。');">
+      <button class="btn btn-ghost btn-sm" type="submit">清空批次，重新选航次</button>
+    </form>
+    <a class="btn btn-outline btn-sm" href="{{ url_for('main.handovers') }}">查看交接记录</a>
+  </div>
+</div>
+
+{# ---------- 共同解 ---------- #}
+<div class="card">
+  <h2>共同可行偏移（全部 {{ batch.voyages | length }} 趟试算量都落在各自复秤容差内的 δ 闭区间）</h2>
+  {% if result.has_common_solution %}
+    <div class="result-hero" style="margin-top:0">
+      <span>共同可行偏移</span>
+      <span class="big">{{ common_cm | length }}</span><span class="unit">段（含单点）</span>
+    </div>
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>序号</th><th>类型</th><th class="num">下限 δ (cm)</th><th class="num">上限 δ (cm)</th></tr></thead>
+        <tbody>
+        {% for seg in common_cm %}
+          <tr>
+            <td>{{ loop.index }}</td>
+            <td>{% if seg.point %}<span class="badge pending">单点</span>{% else %}<span class="badge active">区间</span>{% endif %}</td>
+            <td class="num mono">{{ seg.lo | f2 }}</td>
+            <td class="num mono">{{ seg.hi | f2 }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if common_cm | length > 1 %}
+      <p class="small muted" style="margin-top:8px">
+        各段之间的<b>空档</b>表示：该偏移下至少有一趟试算量超出复秤容差或吃水越界，因此不属于共同解；系统未对空档做任何填充或采样近似。
+      </p>
+    {% endif %}
+  {% else %}
+    <div class="alert error"><span class="ico">✕</span>
+      <span>在 {{ batch.search_lo | f2 }}～{{ batch.search_hi | f2 }} 厘米范围内
+        <b>不存在共同可行偏移</b>：没有任何一个 δ 能让全部 {{ batch.voyages | length }} 趟同时满足容差。
+        请见下方“单趟排查”——逐趟暂去掉该趟复秤参照后即可得到可行范围，供复查该趟复秤或读数。</span>
+    </div>
+  {% endif %}
+</div>
+
+{# ---------- 单趟排查（仅无共同解时） ---------- #}
+{% if not result.has_common_solution %}
+<div class="card">
+  <h2>单趟排查：暂去掉哪一趟的复秤参照后，其余航次存在共同解</h2>
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+      <tr>
+        <th>暂剔除的参照</th><th>船名</th><th>快照表版</th>
+        <th class="num">该趟复秤(t)</th><th>其余航次是否有解</th><th>剔除后可行偏移范围（厘米，保留空档）</th>
+      </tr>
+      </thead>
+      <tbody>
+      {% for d in drop_cm %}
+        <tr>
+          <td><b>{{ d.voyage_code }}</b><br><span class="small muted">交接 #{{ d.handover_id }}</span></td>
+          <td>{{ d.ship_name }}</td>
+          <td><span class="badge gray">{{ d.version_no }}</span></td>
+          <td class="num">{{ d.reweigh | f2 }}</td>
+          <td>
+            {% if d.feasible %}<span class="badge active">有解（{{ d.ranges_cm | length }} 段）</span>
+            {% else %}<span class="badge rolled_back">仍无共同解</span>{% endif %}
+          </td>
+          <td class="mono small">
+            {% if d.feasible %}
+              {% for seg in d.ranges_cm %}
+                {% if seg.point %}单点 {{ seg.lo | f2 }}；{% else %}[{{ seg.lo | f2 }}, {{ seg.hi | f2 }}]；{% endif %}
+              {% endfor %}
+            {% else %}—{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="small muted" style="margin-top:8px">
+    “有解”意味着该趟复秤参照是当前共同解为空的矛盾来源之一，建议优先复查该趟复秤单据、吃水读数或非货物重；
+    若剔除后仍无共同解，则矛盾不止这一趟，需要继续扩大排查。
+  </p>
+</div>
+{% endif %}
+
+{# ---------- 逐趟明细 ---------- #}
+<div class="card">
+  <h2>逐趟试算明细（各自适用域与自身可行范围；δ=0 即原始快照口径）</h2>
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+      <tr>
+        <th>航次号</th><th>表版</th>
+        <th class="num">快照卸货量(t)</th><th class="num">复秤吨数(t)</th>
+        <th class="num">δ=0 试算量(t)</th><th class="num">δ=0 与复秤差(t)</th>
+        <th class="num">适用域 δ (cm)</th><th>自身可行范围（厘米，保留空档）</th>
+      </tr>
+      </thead>
+      <tbody>
+      {% for row in rows_ctx %}
+        {% set d = row.detail %}
+        <tr>
+          <td><a href="{{ url_for('main.handover_detail', handover_id=d.handover_id) }}"><b>{{ d.voyage_code }}</b></a></td>
+          <td><span class="badge gray">{{ d.version_no }}</span></td>
+          <td class="num">{{ d.snapshot_discharge | f2 }}</td>
+          <td class="num">{{ d.reweigh | f2 }}</td>
+          <td class="num">{{ d.q_at_zero | f2 if d.q_at_zero is not none else '越界' }}</td>
+          <td class="num {{ 'discharge' if d.gap_at_zero is not none and d.gap_at_zero | abs <= result.tol + 1e-7 else '' }}">
+            {{ d.gap_at_zero | f2 if d.gap_at_zero is not none else '—' }}
+          </td>
+          <td class="num small mono">[{{ row.domain_cm[0] | f2 }}, {{ row.domain_cm[1] | f2 }}]</td>
+          <td class="mono small">
+            {% if d.own_feasible %}
+              {% for seg in row.ranges_cm %}
+                {% if seg.point %}单点 {{ seg.lo | f2 }}；{% else %}[{{ seg.lo | f2 }}, {{ seg.hi | f2 }}]；{% endif %}
+              {% endfor %}
+            {% else %}<span class="badge rolled_back">范围内无可行偏移</span>{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="small muted" style="margin-top:8px">
+    适用域由该趟快照表界减去两舷原始吃水取交集得到；超出适用域的偏移会让某一舷吃水越界，按系统口径拒算、不计入可行范围。
+    网格共 {{ result.grid_size }} 个分界点，求解为分段线性精确计算，未做步长采样。
+  </p>
+</div>
+
+{# ---------- 改填复秤量重判 ---------- #}
+<div class="card">
+  <h2>改填复秤吨数后用本批参照重判</h2>
+  <p class="small muted">容差（±{{ batch.tol | f2 }} 吨）与偏移范围
+    （{{ batch.search_lo | f2 }}～{{ batch.search_hi | f2 }} 厘米）沿用本批设置；
+    任一行输入无效时，系统会<b>保留原参照与上次结果</b>，不做部分更新。</p>
+  <form method="post" action="{{ url_for('main.offset_check_rejudge') }}">
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>航次号</th><th>快照表版</th><th class="num" style="min-width:200px">新复秤吨数(t)</th></tr></thead>
+        <tbody>
+        {% for row in rows_ctx %}
+          <tr>
+            <td><b>{{ row.detail.voyage_code }}</b></td>
+            <td><span class="badge gray">{{ row.detail.version_no }}</span></td>
+            <td><input type="number" step="0.01" min="0" name="reweigh" required
+                       value="{{ row.detail.reweigh }}"></td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="actions" style="margin-top:12px">
+      <button class="btn btn-primary" type="submit">用新复秤量重新判定</button>
+    </div>
+  </form>
+</div>
+{% endif %}
+
+<script>
+(function () {
+  // 建批表单：勾选后才启用对应复秤输入，未勾选的输入不随表单提交
+  var form = document.getElementById('new-batch-form');
+  if (!form) return;
+  var boxes = form.querySelectorAll('input.pick');
+  var count = document.getElementById('pick-count');
+  function refresh() {
+    var n = 0;
+    boxes.forEach(function (box) {
+      var input = box.closest('tr').querySelector('input.rw');
+      input.disabled = !box.checked;
+      if (!box.checked) input.value = '';
+      if (box.checked) n += 1;
+    });
+    if (count) count.textContent = n;
+  }
+  boxes.forEach(function (box) { box.addEventListener('change', refresh); });
+  refresh();
+})();
+</script>
+{% endblock %}
